@@ -23,6 +23,7 @@ import androidx.compose.ui.unit.dp
 import com.storepos.app.data.StoreRepository
 import com.storepos.app.data.model.*
 import com.storepos.app.ui.components.*
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import java.time.LocalDate
@@ -54,6 +55,8 @@ fun DashboardPage(
     var inventoryCounts by remember { mutableStateOf<List<InventoryCount>>(emptyList()) }
     var loading by remember { mutableStateOf(true) }
     var error by remember { mutableStateOf<String?>(null) }
+    var unavailable by remember { mutableStateOf(emptySet<String>()) }
+    var refreshRequest by remember { mutableIntStateOf(0) }
 
     val role = context.member.role.lowercase()
     val features = entitlements.features.toSet()
@@ -63,9 +66,17 @@ fun DashboardPage(
     val hasReceivables = "receivables" in features
     val hasCounts = "inventory_counts" in features
 
-    LaunchedEffect(context.shop.id, context.member.role) {
+    LaunchedEffect(context.shop.id, context.member.role, features, refreshRequest) {
         loading = true
         error = null
+        unavailable = emptySet()
+        val failures = mutableSetOf<String>()
+        fun <T> readOptional(result: Result<List<T>>, key: String): List<T> =
+            result.getOrElse {
+                if (it is CancellationException) throw it
+                failures.add(key)
+                emptyList()
+            }
         runCatching {
             coroutineScope {
                 val p = async { StoreRepository.products(context.shop.id) }
@@ -74,35 +85,53 @@ fun DashboardPage(
                 val e = if (canSeeFinancials && hasOperations) async { StoreRepository.expenses(context.shop.id) } else null
 
                 val held = async {
-                    runCatching { StoreRepository.heldSales(context.shop.id) }.getOrDefault(emptyList())
+                    runCatching { StoreRepository.heldSales(context.shop.id) }
                 }
                 val recv = async {
                     if (canSeeFinancials && hasReceivables) {
-                        runCatching { StoreRepository.receivables(context.shop.id) }.getOrDefault(emptyList())
-                    } else emptyList()
+                        runCatching { StoreRepository.receivables(context.shop.id) }
+                    } else Result.success(emptyList<CustomerReceivable>())
                 }
                 val rem = async {
-                    if (hasService) runCatching { StoreRepository.serviceReminders(context.shop.id) }.getOrDefault(emptyList()) else emptyList()
+                    if (hasService) runCatching { StoreRepository.serviceReminders(context.shop.id) }
+                    else Result.success(emptyList<ServiceReminder>())
                 }
                 val counts = async {
-                    if (hasCounts) runCatching { StoreRepository.inventoryCounts(context.shop.id) }.getOrDefault(emptyList()) else emptyList()
+                    if (hasCounts) runCatching { StoreRepository.inventoryCounts(context.shop.id) }
+                    else Result.success(emptyList<InventoryCount>())
                 }
 
                 products = p.await()
                 sales = s.await()
                 jobs = j?.await() ?: emptyList()
                 expenses = e?.await() ?: emptyList()
-                heldSales = held.await()
-                receivables = recv.await()
-                reminders = rem.await()
-                inventoryCounts = counts.await()
+                heldSales = readOptional(held.await(), "Held sales")
+                receivables = readOptional(recv.await(), "Receivables")
+                reminders = readOptional(rem.await(), "Due reminders")
+                inventoryCounts = readOptional(counts.await(), "Pending counts")
+                unavailable = failures.toSet()
             }
-        }.onFailure { error = StoreRepository.userMessage(it) }
+        }.onFailure {
+            if (it is CancellationException) throw it
+            error = StoreRepository.userMessage(it)
+        }
         loading = false
     }
 
     if (loading) {
         LoadingView("Loading command center…")
+        return
+    }
+
+    error?.let { message ->
+        Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(16.dp)) {
+            PageHeader("Command Center", context.shop.name)
+            MotoCard(Modifier.fillMaxWidth()) {
+                Text("Dashboard unavailable", style = MaterialTheme.typography.titleLarge)
+                Text(message, color = MaterialTheme.colorScheme.error)
+                Button(onClick = { refreshRequest++ }) { Text("Try again") }
+            }
+        }
         return
     }
 
@@ -135,15 +164,31 @@ fun DashboardPage(
         item {
             PageHeader(
                 title = "Command Center",
-                subtitle = "${context.shop.name} • ${context.member.role.replaceFirstChar { it.uppercase() }}"
+                subtitle = "${context.shop.name} • ${context.member.role.replaceFirstChar { it.uppercase() }}",
+                action = { OutlinedButton(onClick = { refreshRequest++ }) { Text("Refresh") } }
             )
         }
 
-        error?.let { item { Text(it, color = MaterialTheme.colorScheme.error) } }
+        if (unavailable.isNotEmpty()) {
+            item {
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = MaterialTheme.shapes.medium,
+                    color = MaterialTheme.colorScheme.errorContainer,
+                    contentColor = MaterialTheme.colorScheme.onErrorContainer
+                ) {
+                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text("Some data could not load", fontWeight = FontWeight.SemiBold)
+                        Text(unavailable.joinToString(" • ") + ". Refresh to try again.",
+                            style = MaterialTheme.typography.bodyMedium)
+                    }
+                }
+            }
+        }
 
         item {
             BoxWithConstraints {
-                val cols = if (maxWidth >= 720.dp) 4 else 2
+                val cols = if (maxWidth >= 720.dp) 4 else if (maxWidth < 320.dp) 1 else 2
                 val metrics = listOf(
                     Triple("Today's sales", money(todayRevenue), Icons.Rounded.PointOfSale),
                     Triple("Transactions", todaySales.size.toString(), Icons.Rounded.TrendingUp),
@@ -172,7 +217,7 @@ fun DashboardPage(
 
         item {
             BoxWithConstraints {
-                val cols = if (maxWidth >= 920.dp) 5 else if (maxWidth >= 620.dp) 3 else 2
+                val cols = if (maxWidth >= 920.dp) 5 else if (maxWidth >= 620.dp) 3 else if (maxWidth < 320.dp) 1 else 2
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     quickActions.chunked(cols).forEach { row ->
                         Row(
@@ -195,13 +240,13 @@ fun DashboardPage(
 
         item {
             BoxWithConstraints {
-                val cols = if (maxWidth >= 720.dp) 4 else 2
+                val cols = if (maxWidth >= 720.dp) 4 else if (maxWidth < 320.dp) 1 else 2
                 val attention = buildList {
-                    add(Triple("Held sales", heldSales.size.toString(), Icons.Rounded.PauseCircle))
-                    if (hasService) add(Triple("Due reminders", dueReminders.size.toString(), Icons.Rounded.NotificationsActive))
-                    if (hasCounts) add(Triple("Pending counts", pendingCounts.size.toString(), Icons.Rounded.Inventory2))
+                    add(Triple("Held sales", if ("Held sales" in unavailable) "Unavailable" else heldSales.size.toString(), Icons.Rounded.PauseCircle))
+                    if (hasService) add(Triple("Due reminders", if ("Due reminders" in unavailable) "Unavailable" else dueReminders.size.toString(), Icons.Rounded.NotificationsActive))
+                    if (hasCounts) add(Triple("Pending counts", if ("Pending counts" in unavailable) "Unavailable" else pendingCounts.size.toString(), Icons.Rounded.Inventory2))
                     if (canSeeFinancials && hasReceivables) {
-                        add(Triple("Receivables", money(outstandingBalance), Icons.Rounded.AccountBalanceWallet))
+                        add(Triple("Receivables", if ("Receivables" in unavailable) "Unavailable" else money(outstandingBalance), Icons.Rounded.AccountBalanceWallet))
                     }
                 }
                 Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -220,35 +265,14 @@ fun DashboardPage(
             }
         }
 
-        item {
-            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                MotoCard(Modifier.weight(1f)) {
-                    Text("Revenue today", style = MaterialTheme.typography.labelLarge)
-                    Text(
-                        money(todayRevenue),
-                        style = MaterialTheme.typography.headlineMedium,
-                        fontWeight = FontWeight.Black
-                    )
-                    Text(
-                        "${todaySales.size} completed transaction(s)",
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-                MotoCard(Modifier.weight(1f)) {
-                    Text(
-                        if (canSeeFinancials && hasOperations) "Net today" else "Shop activity",
-                        style = MaterialTheme.typography.labelLarge
-                    )
-                    Text(
-                        if (canSeeFinancials && hasOperations) money(todayRevenue - todayExpense) else if (hasService) "${activeJobs.size} active jobs" else "${products.size} products",
-                        style = MaterialTheme.typography.headlineMedium,
-                        fontWeight = FontWeight.Black
-                    )
-                    Text(
-                        if (canSeeFinancials && hasOperations) "Expenses ${money(todayExpense)}"
-                        else "${lowStock.size} low-stock item(s)",
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
+        if (canSeeFinancials && hasOperations) {
+            item {
+                MotoCard(Modifier.fillMaxWidth()) {
+                    Text("Sales less recorded expenses", style = MaterialTheme.typography.labelLarge)
+                    Text(money(todayRevenue - todayExpense),
+                        style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
+                    Text("Expenses today: " + money(todayExpense) + " • Not net profit",
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             }
         }
@@ -318,23 +342,24 @@ private fun QuickActionButton(
     action: DashboardAction,
     modifier: Modifier = Modifier
 ) {
-    OutlinedButton(
-        onClick = action.onClick,
-        modifier = modifier.heightIn(min = 88.dp),
-        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp)
-    ) {
-        Column(
-            modifier = Modifier.fillMaxWidth(),
-            verticalArrangement = Arrangement.spacedBy(4.dp)
-        ) {
-            Icon(action.icon, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+    val primary = action.label == "New sale"
+    val content: @Composable RowScope.() -> Unit = {
+        Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Icon(action.icon, contentDescription = null,
+                tint = if (primary) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.primary)
             Text(action.label, fontWeight = FontWeight.Bold)
-            Text(
-                action.subtitle,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
+            Text(action.subtitle, style = MaterialTheme.typography.bodySmall,
+                color = if (primary) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant)
         }
+    }
+    if (primary) {
+        Button(onClick = action.onClick, modifier = modifier.heightIn(min = 96.dp),
+            shape = MaterialTheme.shapes.large,
+            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp), content = content)
+    } else {
+        OutlinedButton(onClick = action.onClick, modifier = modifier.heightIn(min = 96.dp),
+            shape = MaterialTheme.shapes.large,
+            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp), content = content)
     }
 }
 
@@ -352,6 +377,7 @@ private fun MetricTile(
             style = MaterialTheme.typography.labelLarge,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
-        Text(value, style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Black)
+        Text(value, style = if (value == "Unavailable") MaterialTheme.typography.bodyLarge else MaterialTheme.typography.headlineSmall,
+            fontWeight = FontWeight.Bold)
     }
 }

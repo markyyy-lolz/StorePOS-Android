@@ -116,7 +116,8 @@ class BluetoothReceiptPrinter(
             sectionOrder: List<String> = listOf(
                 "store", "meta", "items", "totals", "payment", "digital", "footer"
             ),
-            footerFeedLines: Int = ReceiptCutSettings.DEFAULT_LINES
+            footerFeedLines: Int = ReceiptCutSettings.DEFAULT_LINES,
+            receiptFreebieRule: com.storepos.app.data.model.ReceiptFreebieRule? = null
         ): ByteArray {
             val charset = Charset.forName("CP437")
             val width = if (paperWidth == 58) 32 else 48
@@ -229,6 +230,8 @@ class BluetoothReceiptPrinter(
             }
 
             sections["footer"] = buildList {
+                // Receipt ends as usual. Promotional claim slip prints on a
+                // separate piece of paper after the first full autocut.
                 add(thin)
                 receiptFooter?.trim()?.takeIf { it.isNotBlank() }?.lines()?.forEach {
                     add(center(it, width))
@@ -237,8 +240,7 @@ class BluetoothReceiptPrinter(
                     add(center("Please come again.", width))
                 }
                 add(thin)
-                add(center("Powered by StorePOS", width))
-                add(center("Retail Management & POS System", width))
+                addAll(PosSupplierFooter.centeredLines(width))
             }
 
             val editable = listOf("meta", "items", "totals", "payment", "tax", "digital")
@@ -277,9 +279,24 @@ class BluetoothReceiptPrinter(
                 }
             }
 
-            // Only extra space between the final "Powered by StorePOS" line
-            // and the hardware cutter is adjustable. The cutter remains full.
+            // Keep the adjustable gap after the final supplier contact line.
+            // The hardware cutter remains full.
             out.write(ReceiptCutSettings.extraFeedAndFullCut(footerFeedLines))
+            if (receiptFreebieRule?.qualifies(sale.totalAmount) == true &&
+                receiptFreebieRule.shopId == sale.shopId) {
+                // Exactly two full cuts for qualifying sales, one for each
+                // physical paper piece. The print queue stores BOTH as one
+                // immutable byte stream to avoid separate duplicate jobs.
+                out.write(
+                    FreeItemClaimSlip.render(
+                        shopName = shopName,
+                        sale = sale,
+                        rule = receiptFreebieRule,
+                        paperWidth = paperWidth,
+                        footerFeedLines = footerFeedLines
+                    )
+                )
+            }
             return out.toByteArray()
         }
 
@@ -327,7 +344,7 @@ class BluetoothReceiptPrinter(
             lines += "Paper width: ${paperWidth}mm"
             lines += "Status: OK"
             lines += "-".repeat(width)
-            lines += center("Powered by StorePOS", width)
+            lines += PosSupplierFooter.centeredLines(width)
             val body = lines.joinToString("\n", postfix = "\n").toByteArray(charset)
 
             val init = byteArrayOf(0x1B, 0x40)

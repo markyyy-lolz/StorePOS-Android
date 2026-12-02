@@ -1,6 +1,7 @@
 package com.storepos.app.ui.screens
 
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
@@ -39,6 +40,8 @@ fun PosCheckoutDialog(
     paymongoAvailable: Boolean = false,
     pricingSubtotal: Double? = null,
     pricingNote: String? = null,
+    submitting: Boolean = false,
+    submissionError: String? = null,
     onDismiss: () -> Unit,
     onComplete: (String?, String?, List<CheckoutPayment>, Double, Double, String?, List<RetailCharge>, String?) -> Unit
 ) {
@@ -120,9 +123,18 @@ fun PosCheckoutDialog(
         refsValid && cashValid && customerMethodsValid && storeCreditValid && paymongoValid
 
     AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("Complete sale", fontWeight = FontWeight.Black) },
+        onDismissRequest = { if (!submitting) onDismiss() },
+        title = { Text("Complete sale", fontWeight = FontWeight.Bold) },
         text = {
+            if (submitting) {
+                Column(Modifier.fillMaxWidth().padding(16.dp), horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    CircularProgressIndicator()
+                    Text("Processing sale…", fontWeight = FontWeight.Bold)
+                    Text("Keep this screen open. Do not submit the payment again.",
+                        style = MaterialTheme.typography.bodyMedium)
+                }
+            } else {
             Column(
                 Modifier
                     .fillMaxWidth()
@@ -130,6 +142,17 @@ fun PosCheckoutDialog(
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
+                Surface(color = MaterialTheme.colorScheme.primaryContainer,
+                    contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                    shape = MaterialTheme.shapes.large, modifier = Modifier.fillMaxWidth()) {
+                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text("Amount due", style = MaterialTheme.typography.labelLarge)
+                        Text(money(total), style = MaterialTheme.typography.headlineLarge, fontWeight = FontWeight.Bold)
+                    }
+                }
+                submissionError?.let { message ->
+                    Text(message, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodyMedium)
+                }
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                     Text("Subtotal", color = MaterialTheme.colorScheme.onSurfaceVariant)
                     Text(money(subtotal), fontWeight = FontWeight.Bold)
@@ -329,6 +352,13 @@ fun PosCheckoutDialog(
                         Text(money(change), color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Black)
                     }
                 }
+                if (abs(paymentTotal - total) >= 0.01) {
+                    Text(if (paymentTotal < total) "Remaining: " + money(total - paymentTotal)
+                        else "Reduce payment allocation by " + money(paymentTotal - total),
+                        color = MaterialTheme.colorScheme.error)
+                }
+                if (!cashValid) Text("Cash tendered must cover the allocated cash payment.",
+                    color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
                 if (offlineMode) {
                     Text(
                         "Offline transaction: it will be queued on this device and becomes final only after cloud sync succeeds.",
@@ -336,6 +366,7 @@ fun PosCheckoutDialog(
                         style = MaterialTheme.typography.bodySmall
                     )
                 }
+            }
             }
         },
         confirmButton = {
@@ -352,12 +383,13 @@ fun PosCheckoutDialog(
                         dueDate.trim().ifBlank { null }
                     )
                 },
-                enabled = cart.isNotEmpty() && paymentValid && managerValid
+                enabled = !submitting && cart.isNotEmpty() && paymentValid && managerValid,
+                modifier = Modifier.heightIn(min = 48.dp)
             ) {
-                Text(if (offlineMode) "Save & queue" else "Complete sale")
+                Text(if (submitting) "Processing…" else if (offlineMode) "Save & queue" else "Complete sale")
             }
         },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } }
+        dismissButton = { TextButton(onClick = onDismiss, enabled = !submitting) { Text("Cancel") } }
     )
 }
 
@@ -440,6 +472,20 @@ private fun PaymentRow(
                     modifier = Modifier.fillMaxWidth(),
                     singleLine = true
                 )
+                val allocation = row.amount.toDoubleOrNull()?.takeIf { it.isFinite() && it > 0 }
+                if (allocation != null) {
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        item {
+                            AssistChip(onClick = { onChange(row.copy(tendered = row.amount)) }, label = { Text("Exact cash") })
+                        }
+                        listOf(20, 50, 100, 200, 500, 1000).filter { it.toDouble() > allocation }.take(3).forEach { bill ->
+                            item {
+                                AssistChip(onClick = { onChange(row.copy(tendered = bill.toString())) },
+                                    label = { Text("₱" + bill) })
+                            }
+                        }
+                    }
+                }
             } else if (row.method == "paymongo") {
                 Text(
                     "StorePOS will show a dynamic QR Ph code with the exact sale amount. No manual reference is needed; payment is verified automatically.",

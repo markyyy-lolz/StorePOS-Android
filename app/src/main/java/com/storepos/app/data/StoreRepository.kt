@@ -369,29 +369,44 @@ object StoreRepository {
         client.from("shop_settings").upsert(settings)
     }
 
-    /**
-     * Download the complete store catalog. PostgREST projects commonly enforce a 1,000
-     * row response cap, so a single select would silently omit grocery products.
-     * Never publish a partial page as a complete offline snapshot if any request fails.
-     */
+    /** Optional store-specific promotional gift; no record means disabled. */
+    suspend fun receiptFreebieRule(shopId: String): ReceiptFreebieRule =
+        client.from("storepos_receipt_freebie_rules").select {
+            filter { eq("shop_id", shopId) }
+        }.decodeList<ReceiptFreebieRule>().firstOrNull()
+            ?: ReceiptFreebieRule(shopId = shopId)
+
+    /** RLS permits only a member with the owner/admin role of this StorePOS shop. */
+    suspend fun updateReceiptFreebieRule(rule: ReceiptFreebieRule) {
+        require(rule.shopId.isNotBlank() && rule.minimumTotal > 0 &&
+            rule.minimumTotal.isFinite() && rule.minimumTotal <= 1_000_000 &&
+            rule.quantity in 1..20 && rule.giftName.length <= 80 &&
+            (!rule.enabled || rule.giftName.isNotBlank())) {
+            "Enter a valid spending threshold and a free item."
+        }
+        client.from("storepos_receipt_freebie_rules").upsert(rule) { select() }
+            .decodeSingle<ReceiptFreebieRule>()
+    }
+
+    /** Fetch the complete shop catalog; the API's row limit can truncate a single request. */
     suspend fun products(shopId: String): List<Product> {
         val pageSize = 500
-        val all = mutableListOf<Product>()
+        val result = mutableListOf<Product>()
         var offset = 0
         while (true) {
             val page = client.from("products").select {
                 filter { eq("shop_id", shopId) }
                 order(column = "id", order = Order.ASCENDING)
-                range(offset.toLong()..(offset + pageSize - 1).toLong())
+                range(offset.toLong()..(offset + pageSize - 1L))
             }.decodeList<Product>()
-            require(page.all { it.shopId == shopId }) {
-                "Cloud returned products from a different StorePOS shop."
+            check(page.all { it.shopId == shopId }) {
+                "Unexpected cross-shop product received from StorePOS Cloud."
             }
-            all.addAll(page)
+            result.addAll(page)
             if (page.size < pageSize) break
             offset += page.size
         }
-        return all.distinctBy { it.id }.sortedBy { it.name.lowercase() }
+        return result.distinctBy { it.id }.sortedBy { it.name.lowercase() }
     }
 
     suspend fun addProduct(input: ProductInsert): Product {
@@ -1106,63 +1121,101 @@ object StoreRepository {
         }.decodeList<AppVersion>().let(::latestStorePosVersion)
 
 
+    /** StorePOS hybrid catalog generation, scoped by the current Auth shop membership. */
+    /**
+     * Replays exactly one inventory event. PostgreSQL serializes the UUID,
+     * validates owner/inventory permissions and catalog epoch, then writes a
+     * movement/product update and immutable idempotency journal atomically.
+     */
+    private val inventorySnapshotJson = Json { encodeDefaults = true }
+
+    suspend fun reconcileOfflineInventory(op: OfflineInventoryOperation) {
+        require(op.kind in setOf("create","edit","adjust","count"))
+        val data = buildJsonObject {
+            put("product_id",op.productId)
+            op.before?.let { put("before",inventorySnapshotJson.encodeToJsonElement(Product.serializer(),it)) }
+            op.after?.let { put("after",inventorySnapshotJson.encodeToJsonElement(Product.serializer(),it)) }
+            op.delta?.let { put("delta",it) }
+            op.expectedStock?.let { put("expected_stock",it) }
+            op.countedStock?.let { put("counted_stock",it) }
+            put("reason",op.reason)
+            op.notes?.let { put("notes",it) }
+        }
+        client.postgrest.rpc(
+            function="storepos_reconcile_inventory",
+            parameters=buildJsonObject {
+                put("p_operation_id",op.id)
+                put("p_shop_id",op.shopId)
+                put("p_actor_id",op.actorId)
+                put("p_epoch",op.catalogEpoch)
+                put("p_kind",op.kind)
+                put("p_data",data)
+            }
+        ).decodeAs<JsonObject>()
+    }
+
+    suspend fun hybridCatalogEpoch(shopId: String): String =
+        client.from("storepos_hybrid_epochs").select {
+            filter { eq("shop_id",shopId) }
+        }.decodeSingle<HybridCatalogEpoch>().epoch
+
+    /**
+     * CASH outbox replay only. This SQL RPC locks both the shop catalog epoch
+     * and relevant stock rows, and shares the same idempotency ledger/key
+     * used by the regular online retail checkout.
+     *
+     * A legacy payload with no epoch MUST be reviewed, not silently posted.
+     */
     suspend fun completeOfflineSale(payload: OfflineSalePayload): Sale {
-        if (payload.payments.isEmpty()) {
-            return client.postgrest.rpc(
-                function = "complete_sale_transaction_v2",
-                parameters = buildJsonObject {
-                    put("p_client_key", payload.clientKey)
-                    put("p_shop_id", payload.shopId)
-                    payload.customerId?.let { put("p_customer_id", it) }
-                    payload.motorcycleId?.let { put("p_motorcycle_id", it) }
-                    payload.jobOrderId?.let { put("p_job_order_id", it) }
-                    put("p_discount_amount", payload.discountAmount)
-                    put("p_tax_amount", payload.taxAmount)
-                    payload.amountTendered?.let { put("p_amount_tendered", it) }
-                    put("p_payment_method", payload.paymentMethod)
-                    payload.referenceNumber?.trim()?.takeIf { it.isNotBlank() }?.let { put("p_reference_number", it) }
-                    put("p_items", buildJsonArray {
+        val epoch = requireNotNull(payload.catalogEpoch) {
+            "HYBRID_CATALOG_REVIEW: old offline sale needs manager reconciliation"
+        }
+        require(epoch.matches(Regex("^[0-9a-fA-F-]{36}$"))) {
+            "HYBRID_CATALOG_REVIEW: missing trusted catalog epoch"
+        }
+        require(!payload.cashierId.isNullOrBlank()) {
+            "HYBRID_CASHIER_MISMATCH: original cashier is missing"
+        }
+        require(payload.payments.isNotEmpty() && payload.payments.all { it.method=="cash" }) {
+            "HYBRID_INVALID: offline replay supports only verified cash"
+        }
+        return client.postgrest.rpc(
+            function = "storepos_hybrid_reconcile_sale",
+            parameters = buildJsonObject {
+                put("p_client_key",payload.clientKey)
+                put("p_shop_id",payload.shopId)
+                put("p_catalog_epoch",epoch)
+                put("p_cashier_id",payload.cashierId)
+                put("p_payload",buildJsonObject {
+                    put("client_key",payload.clientKey)
+                    put("shop_id",payload.shopId)
+                    put("cashier_id",payload.cashierId)
+                    payload.customerId?.let { put("customer_id",it) }
+                    payload.motorcycleId?.let { put("motorcycle_id",it) }
+                    payload.jobOrderId?.let { put("job_order_id",it) }
+                    put("discount_amount",payload.discountAmount)
+                    put("tax_amount",payload.taxAmount)
+                    put("items",buildJsonArray {
                         payload.items.forEach { line ->
                             add(buildJsonObject {
-                                put("product_id", line.productId)
-                                put("quantity", line.quantity)
-                                line.unitPrice?.let { put("unit_price", it) }
+                                put("product_id",line.productId)
+                                put("quantity",line.quantity)
+                                line.unitPrice?.let { put("unit_price",it) }
                             })
                         }
                     })
-                }
-            ).decodeSingle()
-        }
-
-        return client.postgrest.rpc(
-            function = "complete_sale_transaction_v3",
-            parameters = buildJsonObject {
-                put("p_client_key", payload.clientKey)
-                put("p_shop_id", payload.shopId)
-                payload.customerId?.let { put("p_customer_id", it) }
-                payload.motorcycleId?.let { put("p_motorcycle_id", it) }
-                payload.jobOrderId?.let { put("p_job_order_id", it) }
-                put("p_discount_amount", payload.discountAmount)
-                put("p_tax_amount", payload.taxAmount)
-                put("p_items", buildJsonArray {
-                    payload.items.forEach { line ->
-                        add(buildJsonObject {
-                            put("product_id", line.productId)
-                            put("quantity", line.quantity)
-                        })
-                    }
-                })
-                put("p_payments", buildJsonArray {
-                    payload.payments.forEach { payment ->
-                        add(buildJsonObject {
-                            put("method", payment.method)
-                            put("amount", payment.amount)
-                            payment.tendered?.let { put("tendered", it) }
-                            payment.referenceNumber?.trim()?.takeIf { it.isNotBlank() }?.let {
-                                put("reference_number", it)
-                            }
-                        })
-                    }
+                    put("payments",buildJsonArray {
+                        payload.payments.forEach { payment ->
+                            add(buildJsonObject {
+                                put("method",payment.method)
+                                put("amount",payment.amount)
+                                payment.tendered?.let { put("tendered",it) }
+                                payment.referenceNumber?.trim()?.takeIf { it.isNotBlank() }?.let {
+                                    put("reference_number",it)
+                                }
+                            })
+                        }
+                    })
                 })
             }
         ).decodeSingle()

@@ -14,6 +14,11 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.*
@@ -40,11 +45,18 @@ import com.storepos.app.data.RetailRepository
 import com.storepos.app.data.PayMongoRepository
 import com.storepos.app.data.RetailOpsRepository
 import com.storepos.app.data.local.OfflineStore
-import com.storepos.app.data.local.productsWithPendingOfflineSales
+import com.storepos.app.data.local.productsWithQueuedCashSales
+import com.storepos.app.data.local.HybridConnectivity
+import com.storepos.app.data.local.OfflineSyncPolicy
+import com.storepos.app.data.local.OfflineSaleSynchronizer
+import com.storepos.app.data.local.OfflineInventorySynchronizer
+import com.storepos.app.data.local.OfflineSyncWorker
 import com.storepos.app.display.CustomerDisplayController
 import com.storepos.app.data.model.*
 import com.storepos.app.ui.components.*
 import com.storepos.app.printing.ReceiptCutSettings
+import com.storepos.app.printing.OfflineReceiptFormatter
+import com.storepos.app.printing.LocalReceiptPrinter
 import com.storepos.app.printing.BluetoothReceiptPrinter
 import com.storepos.app.printing.PrinterDevice
 import com.storepos.app.printing.PdfReceiptLine
@@ -53,7 +65,6 @@ import com.storepos.app.printing.ReceiptPrinter
 import com.storepos.app.printing.UsbReceiptPrinter
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.time.Instant
@@ -62,6 +73,13 @@ import java.util.Date
 import java.util.UUID
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
+
+private data class OfflineQueuedReceipt(
+    val clientKey: String,
+    val receiptNumber: String,
+    val provisionalTotal: Double,
+    val paperWidth: Int
+)
 
 private data class PendingPayMongoSale(
     val sessionId: String,
@@ -92,6 +110,8 @@ private fun decodePayMongoQr(value: String?): androidx.compose.ui.graphics.Image
 @Composable
 fun PosPage(context: ShopContext, entitlements: PlanEntitlements) {
     var products by remember { mutableStateOf<List<Product>>(emptyList()) }
+    var categories by remember(context.shop.id) { mutableStateOf<List<ProductCategory>>(emptyList()) }
+    var selectedCategory by rememberSaveable(context.shop.id) { mutableStateOf<String?>(null) }
     var customers by remember { mutableStateOf<List<Customer>>(emptyList()) }
     var motorcycles by remember { mutableStateOf<List<Motorcycle>>(emptyList()) }
     var settings by remember { mutableStateOf(ShopSettings(shopId = context.shop.id)) }
@@ -109,6 +129,7 @@ fun PosPage(context: ShopContext, entitlements: PlanEntitlements) {
     var checkout by remember { mutableStateOf(false) }
     var retailQuote by remember { mutableStateOf<RetailQuote?>(null) }
     var preparingCheckout by remember { mutableStateOf(false) }
+    var submittingCheckout by remember { mutableStateOf(false) }
     var serialCheckoutProduct by remember { mutableStateOf<Product?>(null) }
     var quantityProduct by remember { mutableStateOf<Product?>(null) }
     var priceProduct by remember { mutableStateOf<Product?>(null) }
@@ -123,6 +144,8 @@ fun PosPage(context: ShopContext, entitlements: PlanEntitlements) {
     var lastReceiptCart by remember { mutableStateOf<List<CartLine>>(emptyList()) }
     var lastPayments by remember { mutableStateOf<List<CheckoutPayment>>(emptyList()) }
     var lastReceiptToken by remember { mutableStateOf<String?>(null) }
+    // Freeze this sale's offer so PDF/reprint never picks up a later threshold change.
+    var lastReceiptFreebieRule by remember { mutableStateOf<ReceiptFreebieRule?>(null) }
     var receiptPrintedOnce by remember { mutableStateOf(false) }
     var printing by remember { mutableStateOf(false) }
     var printMessage by remember { mutableStateOf<String?>(null) }
@@ -136,11 +159,13 @@ fun PosPage(context: ShopContext, entitlements: PlanEntitlements) {
 
     var offlineMode by remember { mutableStateOf(false) }
     var customerDisplayEnabled by remember { mutableStateOf(false) }
-    var offlineQueued by remember { mutableStateOf<Double?>(null) }
+    var offlineQueued by remember { mutableStateOf<OfflineQueuedReceipt?>(null) }
+    var offlinePrintMessage by remember { mutableStateOf<String?>(null) }
     var pendingCount by remember { mutableStateOf(0) }
+    var needsReviewCount by remember { mutableStateOf(0) }
     var syncingOffline by remember { mutableStateOf(false) }
     var syncingProducts by remember { mutableStateOf(false) }
-    var catalogLastSyncedAt by remember(context.shop.id) { mutableStateOf<Long?>(null) }
+    var catalogCloudSyncedAt by remember(context.shop.id) { mutableStateOf<Long?>(null) }
 
     val scope = rememberCoroutineScope()
     val androidContext = LocalContext.current
@@ -149,6 +174,9 @@ fun PosPage(context: ShopContext, entitlements: PlanEntitlements) {
         prefs.getBoolean("training_mode_" + context.shop.id, false)
     }
     val offlineStore = remember { OfflineStore(androidContext) }
+    var receiptFreebieRule by remember(context.shop.id) {
+        mutableStateOf(offlineStore.loadReceiptFreebieRule(context.shop.id))
+    }
     val customerDisplay = remember { CustomerDisplayController(androidContext) }
     var pendingReceiptPdf by remember { mutableStateOf<Pair<String, ByteArray>?>(null) }
     val saveReceiptPdf = rememberLauncherForActivityResult(
@@ -158,7 +186,13 @@ fun PosPage(context: ShopContext, entitlements: PlanEntitlements) {
         pendingReceiptPdf = null
         if (uri != null && pending != null) {
             runCatching { ReceiptPdfExporter.save(androidContext, uri, pending.second) }
-                .onSuccess { printMessage = "Receipt PDF saved. You can reopen and print it from Files anytime." }
+                .onSuccess {
+                    if (offlineQueued != null) {
+                        offlinePrintMessage = "Provisional receipt PDF saved locally."
+                    } else {
+                        printMessage = "Receipt PDF saved. You can reopen and print it from Files anytime."
+                    }
+                }
                 .onFailure { error = "Unable to save receipt PDF: " + (it.localizedMessage ?: "Storage error") }
         }
     }
@@ -182,7 +216,8 @@ fun PosPage(context: ShopContext, entitlements: PlanEntitlements) {
             digitalReceiptUrl = lastReceiptToken?.let {
                 "https://markyyy-lolz.github.io/StorePOS-Web/#/receipt/" + it
             },
-            paperWidth = prefs.getInt("paper_width", settings.printerPaperWidthMm)
+            paperWidth = prefs.getInt("paper_width", settings.printerPaperWidthMm),
+            receiptFreebieRule = lastReceiptFreebieRule
         )
 
     val scanTone = remember { ToneGenerator(AudioManager.STREAM_MUSIC, 75) }
@@ -245,10 +280,11 @@ fun PosPage(context: ShopContext, entitlements: PlanEntitlements) {
     }
 
     fun submitScannedCode(rawCode: String) {
+        if (preparingCheckout || submittingCheckout || checkout || pendingPayMongo != null) return
         val code = rawCode.trim()
         if (code.isBlank()) return
         val product = products.firstOrNull {
-            it.barcode.equals(code, ignoreCase = true) || it.sku.equals(code, ignoreCase = true)
+            it.isActive && (it.barcode.equals(code, ignoreCase = true) || it.sku.equals(code, ignoreCase = true))
         }
         if (product != null) {
             if (product.isWeighed) quantityProduct = product
@@ -278,69 +314,87 @@ fun PosPage(context: ShopContext, entitlements: PlanEntitlements) {
     }
 
     /**
-     * Catalog sync is independent of settings, customer and reporting requests.
-     * Only a fully downloaded store catalog replaces the SQLite snapshot.
+     * This catalog download is independent of shift/settings/customer endpoints:
+     * a failed optional endpoint must not prevent the full trusted SQLite snapshot
+     * from being saved. Keep all v1.8.6 cloud-epoch/inventory safeguards intact.
      */
     suspend fun refreshCatalog() {
+        if (!HybridConnectivity.hasInternet(androidContext)) {
+            throw java.io.IOException("Internet unavailable; using trusted local products.")
+        }
+        // Never discard offline inventory changes still waiting for confirmation.
+        if (offlineStore.pendingInventory(context.shop.id).isNotEmpty()) {
+            runCatching { OfflineInventorySynchronizer.syncShop(context.shop.id, offlineStore) }
+        }
+        check(offlineStore.pendingInventory(context.shop.id).isEmpty() &&
+            offlineStore.needsReviewInventory(context.shop.id).isEmpty()) {
+            "Offline inventory requires synchronization or manager review before catalog replacement."
+        }
+        val before = StoreRepository.hybridCatalogEpoch(context.shop.id)
         val downloaded = StoreRepository.products(context.shop.id)
-        val localView = productsWithPendingOfflineSales(
-            cloudProducts = downloaded,
-            pending = offlineStore.pendingSales(),
-            shopId = context.shop.id
+        val after = StoreRepository.hybridCatalogEpoch(context.shop.id)
+        check(before == after) {
+            "Cloud catalog changed during download. Retry while connected."
+        }
+        val safeView = productsWithQueuedCashSales(
+            downloaded,
+            offlineStore.pendingSales(context.shop.id) + offlineStore.needsReview(context.shop.id),
+            context.shop.id,
+            after
         )
-        offlineStore.saveProducts(context.shop.id, localView)
-        offlineStore.markProductsCloudSynced(context.shop.id)
-        products = localView
-        catalogLastSyncedAt = offlineStore.productsCloudSyncedAt(context.shop.id)
-        offlineMode = false
+        offlineStore.saveTrustedProducts(context.shop.id, safeView, after)
+        products = safeView
+        catalogCloudSyncedAt = offlineStore.productsCloudSyncedAt(context.shop.id)
+        // Keep the trusted catalog even when optional category metadata fails.
+        runCatching { StoreRepository.categories(context.shop.id) }
+            .onSuccess { categories = it; offlineStore.saveCategories(context.shop.id, it) }
     }
 
     suspend fun refresh() {
-        val catalogResult = runCatching { refreshCatalog() }
-        if (catalogResult.isFailure) {
-            // Cached products are usable without any cloud connection, including
-            // when this device opens POS for the first time after going offline.
-            if (!offlineStore.hasProductSnapshot(context.shop.id)) {
-                throw (catalogResult.exceptionOrNull()
-                    ?: IllegalStateException("No local product catalog is available."))
+        try {
+            refreshCatalog()
+            // Shop-wide promotional rule is independent of cashier/shift endpoints.
+            // Persist the verified cloud value for receipt printing after a cold offline restart.
+            runCatching { StoreRepository.receiptFreebieRule(context.shop.id) }
+                .onSuccess { updated ->
+                    receiptFreebieRule = updated
+                    offlineStore.saveReceiptFreebieRule(updated)
+                }
+            coroutineScope {
+                val c = async { StoreRepository.customers(context.shop.id) }
+                val m = async { StoreRepository.motorcycles(context.shop.id) }
+                val s = async { StoreRepository.shopSettings(context.shop.id) }
+                val sh = async { StoreRepository.cashierShifts(context.shop.id) }
+                val h = async { StoreRepository.heldSales(context.shop.id) }
+                val rs = async { RetailRepository.serials(context.shop.id) }
+                val rp = async { RetailRepository.promos(context.shop.id) }
+                val rf = async { RetailRepository.favorites(context.shop.id) }
+                customers = c.await()
+                motorcycles = m.await()
+                settings = s.await()
+                shifts = sh.await()
+                heldSales = h.await()
+                retailSerials = rs.await()
+                retailPromos = rp.await()
+                retailFavorites = rf.await()
             }
-            products = offlineStore.loadProducts(context.shop.id)
-            customers = offlineStore.loadCustomers(context.shop.id)
-            motorcycles = offlineStore.loadMotorcycles(context.shop.id)
-            catalogLastSyncedAt = offlineStore.productsCloudSyncedAt(context.shop.id)
-            offlineMode = true
-        } else {
-            // Optional cloud endpoints cannot prevent products from being cached.
-            supervisorScope {
-                val c = async { runCatching { StoreRepository.customers(context.shop.id) } }
-                val m = async { runCatching { StoreRepository.motorcycles(context.shop.id) } }
-                val s = async { runCatching { StoreRepository.shopSettings(context.shop.id) } }
-                val sh = async { runCatching { StoreRepository.cashierShifts(context.shop.id) } }
-                val h = async { runCatching { StoreRepository.heldSales(context.shop.id) } }
-                val rs = async { runCatching { RetailRepository.serials(context.shop.id) } }
-                val rp = async { runCatching { RetailRepository.promos(context.shop.id) } }
-                val rf = async { runCatching { RetailRepository.favorites(context.shop.id) } }
+            offlineStore.saveCustomers(context.shop.id, customers)
+            offlineStore.saveMotorcycles(context.shop.id, motorcycles)
 
-                c.await().onSuccess {
-                    customers = it
-                    offlineStore.saveCustomers(context.shop.id, it)
-                }
-                m.await().onSuccess {
-                    motorcycles = it
-                    offlineStore.saveMotorcycles(context.shop.id, it)
-                }
-                s.await().onSuccess { settings = it }
-                sh.await().onSuccess { shifts = it }
-                h.await().onSuccess { heldSales = it }
-                rs.await().onSuccess { retailSerials = it }
-                rp.await().onSuccess { retailPromos = it }
-                rf.await().onSuccess { retailFavorites = it }
-            }
             val open = shifts.firstOrNull { it.userId == context.userId && it.status == "open" }
             prefs.edit().apply {
                 if (open != null) putString("open_shift_" + context.shop.id, open.id)
-                else if (shifts.isNotEmpty()) remove("open_shift_" + context.shop.id)
+                else remove("open_shift_" + context.shop.id)
             }.apply()
+            offlineMode = false
+        } catch (cloudError: Throwable) {
+            products = offlineStore.loadProducts(context.shop.id)
+            categories = offlineStore.loadCategories(context.shop.id)
+            customers = offlineStore.loadCustomers(context.shop.id)
+            motorcycles = offlineStore.loadMotorcycles(context.shop.id)
+            catalogCloudSyncedAt = offlineStore.productsCloudSyncedAt(context.shop.id)
+            offlineMode = true
+            if (products.isEmpty()) throw cloudError
         }
         paymongoIntegration = if (
             !offlineMode &&
@@ -349,7 +403,8 @@ fun PosPage(context: ShopContext, entitlements: PlanEntitlements) {
         ) {
             runCatching { PayMongoRepository.integration(context.shop.id) }.getOrNull()
         } else null
-        pendingCount = offlineStore.pendingSales().count { it.payload.shopId == context.shop.id }
+        pendingCount = offlineStore.pendingSales(context.shop.id).size
+        needsReviewCount = offlineStore.needsReview(context.shop.id).size
     }
 
     fun requiresRetailOnline(lines: List<CartLine> = cart): Boolean =
@@ -365,7 +420,7 @@ fun PosPage(context: ShopContext, entitlements: PlanEntitlements) {
         } || retailPromos.any { it.isActive }
 
     fun beginCheckout() {
-        if (cart.isEmpty() || preparingCheckout) return
+        if (cart.isEmpty() || preparingCheckout || submittingCheckout || checkout || pendingPayMongo != null) return
         if (trainingMode) {
             retailQuote = null
             checkout = true
@@ -383,9 +438,14 @@ fun PosPage(context: ShopContext, entitlements: PlanEntitlements) {
             serialCheckoutProduct = serialLine.product
             return
         }
-        if (offlineMode) {
+        if (offlineMode || !HybridConnectivity.hasInternet(androidContext)) {
+            offlineMode = true
             if (requiresRetailOnline()) {
                 error = "Packs, promos, weighed items, batches and serialized stock require StorePOS Cloud checkout. Reconnect before completing this cart."
+                return
+            }
+            if (!offlineStore.isProductCacheTrusted(context.shop.id)) {
+                error = "Connect once to refresh this shop's products after the catalog reset before accepting offline sales."
                 return
             }
             retailQuote = null
@@ -393,8 +453,9 @@ fun PosPage(context: ShopContext, entitlements: PlanEntitlements) {
             return
         }
 
+        preparingCheckout = true
         scope.launch {
-            preparingCheckout = true
+            try {
             error = null
             val previewCart = cart.map { it.copy(unitPriceOverride = null) }
             runCatching { RetailRepository.quote(context.shop.id, previewCart) }
@@ -409,24 +470,48 @@ fun PosPage(context: ShopContext, entitlements: PlanEntitlements) {
                     retailQuote = quote.copy(subtotal = adjustedSubtotal)
                     checkout = true
                 }
-                .onFailure { error = StoreRepository.userMessage(it) }
-            preparingCheckout = false
+                .onFailure { failure ->
+                    if (HybridConnectivity.isConnectionFailure(failure) ||
+                        !HybridConnectivity.hasInternet(androidContext)) {
+                        offlineMode = true
+                        when {
+                            !offlineStore.isProductCacheTrusted(context.shop.id) ->
+                                error = "Reconnect once to verify the current shop inventory before offline checkout."
+                            requiresRetailOnline() ->
+                                error = "This advanced transaction requires online pricing. Basic cash sales remain available offline."
+                            else -> {
+                                retailQuote = null
+                                error = null
+                                checkout = true
+                            }
+                        }
+                    } else error = StoreRepository.userMessage(failure)
+                }
+            } finally {
+                preparingCheckout = false
+            }
         }
     }
 
     suspend fun syncOfflineSales() {
+        if (syncingOffline || !HybridConnectivity.hasInternet(androidContext)) return
         syncingOffline = true
-        val pending = offlineStore.pendingSales().filter { it.payload.shopId == context.shop.id }
-        pending.forEach { queued ->
-            runCatching { StoreRepository.completeOfflineSale(queued.payload) }
-                .onSuccess { offlineStore.removePendingSale(queued.id) }
-                .onFailure { offlineStore.setPendingError(queued.id, StoreRepository.userMessage(it)) }
-        }
-        pendingCount = offlineStore.pendingSales().count { it.payload.shopId == context.shop.id }
-        syncingOffline = false
-        if (pendingCount == 0 && pending.isNotEmpty()) {
-            error = null
-            runCatching { refresh() }
+        try {
+            val summary = OfflineSaleSynchronizer.syncShop(context.shop.id, offlineStore)
+            pendingCount = summary.pending
+            needsReviewCount = summary.needsReview
+            if (summary.synced > 0) {
+                runCatching { refresh() }
+            }
+            when {
+                summary.needsReview > 0 ->
+                    error = "Some offline cash sales need manager review (reset/price/stock). " +
+                        "They remain saved locally and have NOT been posted to the cloud."
+                summary.message != null -> error = summary.message
+                summary.synced > 0 -> error = null
+            }
+        } finally {
+            syncingOffline = false
         }
     }
 
@@ -444,6 +529,7 @@ fun PosPage(context: ShopContext, entitlements: PlanEntitlements) {
             paperWidth = paperWidth,
             receiptHeader = settings.receiptHeader,
             receiptFooter = settings.receiptFooter,
+            receiptFreebieRule = lastReceiptFreebieRule,
             payments = payments,
             cashierLabel = if (settings.receiptShowCashier) (StoreRepository.currentUserEmail() ?: context.member.role) else null,
             openCashDrawer = settings.cashDrawerEnabled && payments.any { it.method == "cash" },
@@ -529,13 +615,16 @@ fun PosPage(context: ShopContext, entitlements: PlanEntitlements) {
     }
 
     LaunchedEffect(context.shop.id) {
-        // Display cached stock and barcodes immediately; cloud can take longer.
-        if (offlineStore.hasProductSnapshot(context.shop.id)) {
+        OfflineSyncWorker.schedule(androidContext, context.shop.id)
+        // Display the last trusted shop catalog immediately, even without internet.
+        if (offlineStore.isProductCacheTrusted(context.shop.id)) {
             products = offlineStore.loadProducts(context.shop.id)
+            categories = offlineStore.loadCategories(context.shop.id)
             customers = offlineStore.loadCustomers(context.shop.id)
             motorcycles = offlineStore.loadMotorcycles(context.shop.id)
-            catalogLastSyncedAt = offlineStore.productsCloudSyncedAt(context.shop.id)
-            pendingCount = offlineStore.pendingSales().count { it.payload.shopId == context.shop.id }
+            catalogCloudSyncedAt = offlineStore.productsCloudSyncedAt(context.shop.id)
+            pendingCount = offlineStore.pendingSales(context.shop.id).size
+            needsReviewCount = offlineStore.needsReview(context.shop.id).size
             offlineMode = true
             loading = false
         }
@@ -544,20 +633,27 @@ fun PosPage(context: ShopContext, entitlements: PlanEntitlements) {
         loading = false
     }
 
+    // Automatic retry while the POS register is open. Both tablets keep
+    // distinct local queues and send them through idempotent cloud RPC keys.
     LaunchedEffect(context.shop.id) {
-        // Retry quietly after a network outage and keep the local catalog fresh.
+        while (true) {
+            delay(30_000)
+            if (pendingCount > 0 && !syncingOffline) {
+                runCatching { syncOfflineSales() }
+            } else if (offlineMode && pendingCount == 0) {
+                runCatching { refresh() }
+            }
+        }
+    }
+
+    LaunchedEffect(context.shop.id) {
+        // Refresh cloud-origin products regularly without disrupting a live basket.
         while (true) {
             delay(120_000)
-            if (!checkout && pendingPayMongo == null && !preparingCheckout &&
-                !syncingOffline && !syncingProducts) {
-                val refreshed = runCatching { refreshCatalog() }.isSuccess
-                if (refreshed) {
-                    if (offlineStore.pendingSales().any { it.payload.shopId == context.shop.id }) {
-                        runCatching { syncOfflineSales() }
-                    }
-                } else if (offlineStore.hasProductSnapshot(context.shop.id)) {
-                    offlineMode = true
-                }
+            if (cart.isEmpty() && !checkout && !preparingCheckout &&
+                pendingPayMongo == null && !syncingOffline && !syncingProducts &&
+                HybridConnectivity.hasInternet(androidContext)) {
+                runCatching { refresh() }
             }
         }
     }
@@ -624,6 +720,7 @@ fun PosPage(context: ShopContext, entitlements: PlanEntitlements) {
                         lastReceiptCart = pending.receiptCart
                         lastPayments = listOf(verifiedPayment)
                         lastSale = result.sale
+                        lastReceiptFreebieRule = receiptFreebieRule
                         lastSaleTraining = false
                         receiptPrintedOnce = false
                         cart = emptyList()
@@ -663,13 +760,13 @@ fun PosPage(context: ShopContext, entitlements: PlanEntitlements) {
 
     if (loading) return LoadingView("Opening POS…")
 
-    val visible = products.filter {
-        it.isActive && (query.isBlank() ||
-            it.name.contains(query, true) ||
-            it.sku.contains(query, true) ||
-            it.barcode?.contains(query, true) == true ||
-            it.brand?.contains(query, true) == true)
+    val activeProducts = remember(products) { products.filter { it.isActive } }
+    val categoryOptions = remember(activeProducts, categories) { cashierCategoryOptions(activeProducts, categories) }
+    val effectiveCategory = selectedCategory?.takeIf { key -> categoryOptions.any { it.key == key } }
+    val visible = remember(activeProducts, categories, effectiveCategory, query) {
+        cashierVisibleProducts(activeProducts, categories, effectiveCategory, query)
     }
+    val checkoutLocked = preparingCheckout || submittingCheckout || checkout || pendingPayMongo != null
     val favoriteProducts = retailFavorites.mapNotNull { favorite -> products.firstOrNull { it.id == favorite.productId && it.isActive } }
     val openShift = shifts.firstOrNull { it.userId == context.userId && it.status == "open" }
     val cachedOpenShift = prefs.getString("open_shift_" + context.shop.id, null)
@@ -680,103 +777,106 @@ fun PosPage(context: ShopContext, entitlements: PlanEntitlements) {
     val cashierRole = context.member.role.lowercase() == "cashier"
 
     Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        PageHeader(
-            "Point of Sale",
-            when {
-                trainingMode -> "TRAINING MODE • practice only • no real sale, stock or cloud posting"
-                offlineMode -> "Offline mode • cached catalog • queued transactions sync when online"
-                else -> "Production register • scan, hold, split tender & receipt printing"
-            },
-            action = {
-                Row(horizontalArrangement = Arrangement.spacedBy(7.dp), verticalAlignment = Alignment.CenterVertically) {
-                    OutlinedButton(
-                        onClick = {
-                            if (customerDisplayEnabled) {
-                                customerDisplayEnabled = false
-                            } else if (customerDisplay.hasExternalDisplay()) {
-                                customerDisplayEnabled = true
-                            } else {
-                                error = "No external customer display detected. Connect an HDMI / presentation display and try again."
-                            }
-                        }
-                    ) {
-                        Icon(
-                            if (customerDisplayEnabled) Icons.Rounded.DesktopWindows else Icons.Rounded.ScreenshotMonitor,
-                            contentDescription = null
-                        )
-                        Spacer(Modifier.width(4.dp))
-                        Text(if (customerDisplayEnabled) "Display on" else "Customer display")
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(Modifier.weight(1f)) {
+                Text("Point of Sale", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
+                Text(context.shop.name, style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = if (offlineMode || !registerOpen) MaterialTheme.colorScheme.errorContainer
+                    else MaterialTheme.colorScheme.primaryContainer,
+                contentColor = if (offlineMode || !registerOpen) MaterialTheme.colorScheme.onErrorContainer
+                    else MaterialTheme.colorScheme.onPrimaryContainer
+            ) {
+                Text(when {
+                    trainingMode -> "Training"
+                    offlineMode -> "Offline"
+                    !registerOpen -> "Shift required"
+                    else -> "Register open"
+                }, Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                    style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
+            }
+        }
+        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            item {
+                OutlinedButton(
+                    onClick = {
+                        if (customerDisplayEnabled) customerDisplayEnabled = false
+                        else if (customerDisplay.hasExternalDisplay()) customerDisplayEnabled = true
+                        else error = "No external customer display detected. Connect an HDMI / presentation display and try again."
                     }
-                    if (offlineMode) {
-                        AssistChip(onClick = {}, label = { Text("OFFLINE") })
-                    } else {
-                        AssistChip(
-                            onClick = {},
-                            label = { Text(if (registerOpen) "REGISTER OPEN" else "SHIFT REQUIRED") },
-                            leadingIcon = {
-                                Icon(
-                                    if (registerOpen) Icons.Rounded.PointOfSale else Icons.Rounded.LockClock,
-                                    contentDescription = null
-                                )
-                            }
-                        )
-                    }
-                    if (heldSales.isNotEmpty()) {
-                        OutlinedButton(onClick = { recallOpen = true }) {
-                            Icon(Icons.Rounded.Restore, null)
-                            Spacer(Modifier.width(4.dp))
-                            Text("Held " + heldSales.size)
-                        }
-                    }
-                    if (pendingCount > 0) {
-                        Button(
-                            onClick = { scope.launch { syncOfflineSales() } },
-                            enabled = !syncingOffline && registerOpen
-                        ) {
-                            Text(if (syncingOffline) "Syncing…" else "Sync " + pendingCount)
-                        }
-                    }
+                ) {
+                    Icon(if (customerDisplayEnabled) Icons.Rounded.DesktopWindows else Icons.Rounded.ScreenshotMonitor,
+                        contentDescription = null)
+                    Spacer(Modifier.width(4.dp))
+                    Text(if (customerDisplayEnabled) "Display on" else "Customer display")
                 }
             }
-        )
+            if (heldSales.isNotEmpty()) item {
+                OutlinedButton(onClick = { recallOpen = true }, enabled = !checkoutLocked) {
+                    Icon(Icons.Rounded.Restore, null)
+                    Spacer(Modifier.width(4.dp))
+                    Text("Held " + heldSales.size)
+                }
+            }
+            if (needsReviewCount > 0) item {
+                AssistChip(
+                    onClick = {
+                        error = "$needsReviewCount offline sale(s) need manager review. " +
+                            "Original receipt and customer payment details are retained on this tablet; " +
+                            "they will not auto-sync after a factory reset or stock/price conflict."
+                    },
+                    label = { Text("Needs review: " + needsReviewCount) }
+                )
+            }
+            if (pendingCount > 0) item {
+                Button(onClick = { scope.launch { syncOfflineSales() } },
+                    enabled = !syncingOffline && registerOpen && !checkoutLocked) {
+                    Text(if (syncingOffline) "Syncing…" else "Sync " + pendingCount)
+                }
+            }
+        }
 
-        error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+        if (!checkout) error?.let { message ->
+            Surface(color = MaterialTheme.colorScheme.errorContainer,
+                contentColor = MaterialTheme.colorScheme.onErrorContainer,
+                shape = MaterialTheme.shapes.medium) {
+                Text(message, Modifier.fillMaxWidth().padding(10.dp), style = MaterialTheme.typography.bodySmall)
+            }
+        }
         Row(
             Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             Text(
-                "Saved locally: " + products.size + " products" +
-                    (catalogLastSyncedAt?.let {
-                        " • Last cloud sync: " + DateFormat.getDateTimeInstance(
+                "Products saved in SQLite: " + products.size +
+                    (catalogCloudSyncedAt?.let {
+                        " • Cloud sync: " + DateFormat.getDateTimeInstance(
                             DateFormat.SHORT, DateFormat.SHORT
                         ).format(Date(it))
-                    } ?: " • Cloud sync not completed"),
-                style = MaterialTheme.typography.labelSmall,
+                    } ?: " • No completed cloud sync"),
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
+                style = MaterialTheme.typography.labelSmall,
                 modifier = Modifier.weight(1f)
             )
             TextButton(
+                enabled = !syncingProducts && !syncingOffline && !checkoutLocked,
                 onClick = {
                     scope.launch {
                         syncingProducts = true
-                        runCatching { refreshCatalog() }
+                        runCatching { refresh() }
                             .onSuccess { error = null }
-                            .onFailure {
-                                if (offlineStore.hasProductSnapshot(context.shop.id)) {
-                                    offlineMode = true
-                                }
-                                error = "Cannot sync products right now. The saved offline catalog is still available: " +
-                                    StoreRepository.userMessage(it)
-                            }
+                            .onFailure { error = StoreRepository.userMessage(it) }
                         syncingProducts = false
                     }
-                },
-                enabled = !syncingProducts && !syncingOffline
+                }
             ) {
                 Icon(Icons.Rounded.Sync, contentDescription = null)
-                Spacer(Modifier.width(4.dp))
+                Spacer(Modifier.width(3.dp))
                 Text(if (syncingProducts) "Syncing…" else "Sync Products")
             }
         }
@@ -805,43 +905,18 @@ fun PosPage(context: ShopContext, entitlements: PlanEntitlements) {
         }
 
         if (favoriteProducts.isNotEmpty()) {
-            MotoCard(Modifier.fillMaxWidth()) {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Row(
-                        Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Icon(Icons.Rounded.Star, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-                        Spacer(Modifier.width(8.dp))
-                        Column(Modifier.weight(1f)) {
-                            Text("Quick favorites", fontWeight = FontWeight.Black)
-                            Text(
-                                "Tap a saved item to add it to the cart.",
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                style = MaterialTheme.typography.bodySmall
-                            )
-                        }
-                    }
-                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        items(favoriteProducts, key = { it.id }) { product ->
-                            AssistChip(
-                                onClick = {
-                                    if (product.isWeighed) quantityProduct = product
-                                    else cart = addLine(cart, product)
-                                },
-                                label = {
-                                    Column {
-                                        Text(product.name, fontWeight = FontWeight.Bold)
-                                        Text(
-                                            money(product.sellingPrice),
-                                            style = MaterialTheme.typography.labelSmall
-                                        )
-                                    }
-                                },
-                                leadingIcon = { Icon(Icons.Rounded.AddShoppingCart, contentDescription = null) }
-                            )
-                        }
-                    }
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                item { Text("Favorites", style = MaterialTheme.typography.labelLarge) }
+                items(favoriteProducts, key = { it.id }) { product ->
+                    AssistChip(
+                        enabled = !checkoutLocked,
+                        onClick = {
+                            if (product.isWeighed) quantityProduct = product
+                            else cart = addLine(cart, product)
+                        },
+                        label = { Text(product.name, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                        leadingIcon = { Icon(Icons.Rounded.Star, contentDescription = null) }
+                    )
                 }
             }
         }
@@ -866,69 +941,79 @@ fun PosPage(context: ShopContext, entitlements: PlanEntitlements) {
         }
 
         BoxWithConstraints(Modifier.weight(1f)) {
-            if (maxWidth >= 800.dp) {
-                Row(Modifier.fillMaxSize(), horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-                    ProductList(
-                        visible,
-                        query,
-                        { query = it },
-                        {
+            val wide = maxWidth >= 680.dp
+            val cartPanelWidth = (maxWidth * 0.38f).coerceIn(280.dp, 420.dp)
+            val canCheckout = cart.isNotEmpty() && registerOpen && !checkoutLocked
+            val canHold = !trainingMode && settings.allowHoldSales && cart.isNotEmpty() && !offlineMode && !checkoutLocked
+            val catalog: @Composable (Modifier) -> Unit = { gridModifier ->
+                ProductList(
+                    products = visible,
+                    scannerProducts = activeProducts,
+                    categoryOptions = categoryOptions,
+                    selectedCategory = effectiveCategory,
+                    onCategory = { selectedCategory = it },
+                    query = query,
+                    onQuery = { query = it },
+                    onAdd = {
+                        if (!checkoutLocked) {
                             if (it.isWeighed) quantityProduct = it
                             else cart = addLine(cart, it)
-                        },
-                        { submitScannedCode(it) },
-                        { scanBarcode() },
-                        Modifier.weight(1.3f)
-                    )
+                        }
+                    },
+                    onSubmit = { submitScannedCode(it) },
+                    onScan = { scanBarcode() },
+                    enabled = !checkoutLocked,
+                    offline = offlineMode,
+                    modifier = gridModifier
+                )
+            }
+            if (wide) {
+                Row(Modifier.fillMaxSize(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    catalog(Modifier.weight(1f))
                     CartCard(
                         cart = cart,
                         onQty = { p, d -> cart = changeQty(cart, p, d) },
                         onOverride = { priceProduct = it },
-                        onHold = { if (cart.isNotEmpty()) holdOpen = true },
+                        onEditQuantity = { quantityProduct = it },
+                        onRemove = { p -> cart = cart.filterNot { it.product.id == p.id } },
+                        onHold = { holdOpen = true },
                         onCheckout = { beginCheckout() },
-                        checkoutEnabled = cart.isNotEmpty() && registerOpen && !preparingCheckout,
-                        holdEnabled = !trainingMode && settings.allowHoldSales && cart.isNotEmpty() && !offlineMode,
-                        modifier = Modifier.weight(.9f)
+                        checkoutEnabled = canCheckout,
+                        holdEnabled = canHold,
+                        editingEnabled = !checkoutLocked,
+                        preparing = preparingCheckout,
+                        modifier = Modifier.width(cartPanelWidth)
                     )
                 }
             } else {
-                Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    ProductList(
-                        visible,
-                        query,
-                        { query = it },
-                        {
-                            if (it.isWeighed) quantityProduct = it
-                            else cart = addLine(cart, it)
-                        },
-                        { submitScannedCode(it) },
-                        { scanBarcode() },
-                        Modifier.weight(1f)
-                    )
-                    Surface(shape = RoundedCornerShape(18.dp), tonalElevation = 3.dp) {
-                        Row(
-                            Modifier.fillMaxWidth().padding(12.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            Column(Modifier.weight(1f)) {
-                                Text(cart.sumOf { it.quantity }.toInt().toString() + " item(s)")
-                                Text(money(cart.sumOf { it.lineTotal }), fontWeight = FontWeight.Black)
-                            }
-                            OutlinedButton(onClick = { cartEditorOpen = true }, enabled = cart.isNotEmpty()) {
-                                Text("Cart")
-                            }
-                            if (!trainingMode && settings.allowHoldSales && !offlineMode) {
-                                OutlinedButton(onClick = { holdOpen = true }, enabled = cart.isNotEmpty()) {
-                                    Text("Hold")
+                Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    catalog(Modifier.weight(1f))
+                    Surface(
+                        shape = RoundedCornerShape(16.dp),
+                        color = MaterialTheme.colorScheme.surface,
+                        tonalElevation = 2.dp,
+                        shadowElevation = 2.dp
+                    ) {
+                        Column(Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Column(Modifier.weight(1f)) {
+                                    Text("${cart.size} line(s) • Subtotal", style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    Text(money(cart.sumOf { it.lineTotal }), style = MaterialTheme.typography.titleLarge,
+                                        fontWeight = FontWeight.Bold)
+                                }
+                                OutlinedButton(onClick = { cartEditorOpen = true }, enabled = cart.isNotEmpty() && !checkoutLocked) {
+                                    Icon(Icons.Rounded.ShoppingCart, contentDescription = null)
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Cart")
+                                }
+                                if (!trainingMode && settings.allowHoldSales && !offlineMode) {
+                                    OutlinedButton(onClick = { holdOpen = true }, enabled = canHold) { Text("Hold") }
                                 }
                             }
-                            Button(
-                                onClick = { beginCheckout() },
-                                enabled = cart.isNotEmpty() && registerOpen
-                            ) {
-                                Text("Checkout")
-                            }
+                            CheckoutAction(onCheckout = { beginCheckout() }, enabled = canCheckout,
+                                preparing = preparingCheckout, modifier = Modifier.fillMaxWidth())
                         }
                     }
                 }
@@ -939,6 +1024,7 @@ fun PosPage(context: ShopContext, entitlements: PlanEntitlements) {
     quantityProduct?.let { product ->
         QuantityEntryDialog(
             product = product,
+            initialQuantity = cart.firstOrNull { it.product.id == product.id }?.quantity ?: 1.0,
             onDismiss = { quantityProduct = null },
             onApply = { quantity ->
                 cart = setProductQuantity(cart, product, quantity)
@@ -995,6 +1081,8 @@ fun PosPage(context: ShopContext, entitlements: PlanEntitlements) {
             cart = cart,
             onDismiss = { cartEditorOpen = false },
             onQty = { product, delta -> cart = changeQty(cart, product, delta) },
+            onEditQuantity = { product -> cartEditorOpen = false; quantityProduct = product },
+            onRemove = { product -> cart = cart.filterNot { it.product.id == product.id } },
             onOverride = { product ->
                 cartEditorOpen = false
                 priceProduct = product
@@ -1195,6 +1283,7 @@ fun PosPage(context: ShopContext, entitlements: PlanEntitlements) {
                     lastReceiptCart = emptyList()
                     lastPayments = emptyList()
                     lastReceiptToken = null
+                    lastReceiptFreebieRule = null
                     receiptPrintedOnce = false
                     printMessage = null
                 }
@@ -1280,21 +1369,117 @@ fun PosPage(context: ShopContext, entitlements: PlanEntitlements) {
 
     offlineQueued?.let { provisional ->
         AlertDialog(
-            onDismissRequest = { offlineQueued = null },
+            onDismissRequest = { offlineQueued = null; offlinePrintMessage = null },
             icon = { Icon(Icons.Rounded.CloudOff, null, modifier = Modifier.size(44.dp)) },
-            title = { Text("Sale saved offline", fontWeight = FontWeight.Black) },
+            title = { Text("Offline cash sale saved", fontWeight = FontWeight.Black) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("Stored on this device. It becomes a final StorePOS transaction only after cloud sync succeeds.")
-                    Text("Provisional total: " + money(provisional), fontWeight = FontWeight.Bold)
                     Text(
-                        "Pending sync: " + pendingCount + ". Keep this cashier shift open until all queued sales sync.",
+                        "This cash sale is stored on this tablet, not yet posted to StorePOS Cloud. " +
+                            "The provisional receipt is NOT a final cloud sale receipt."
+                    )
+                    Text(
+                        "Pending reference: " + provisional.receiptNumber,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text("Cash total: " + money(provisional.provisionalTotal), fontWeight = FontWeight.Bold)
+                    Text(
+                        "Pending sync: " + pendingCount +
+                            ". Keep this cashier shift open until all queued sales sync.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
+                    if (com.storepos.app.printing.SharedPrintRepository.mode(androidContext) != "direct") {
+                        Text(
+                            "Shared cloud printer is unavailable offline. Print locally only if the " +
+                                "VOZY G80 is directly paired by Bluetooth or USB with THIS tablet.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    offlinePrintMessage?.let {
+                        Text(
+                            it,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (it.contains("not printed", true))
+                                MaterialTheme.colorScheme.error
+                            else MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
                 }
             },
-            confirmButton = { Button(onClick = { offlineQueued = null }) { Text("Done") } }
+            confirmButton = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = {
+                                printing = true
+                                offlinePrintMessage = null
+                                scope.launch {
+                                    try {
+                                        val bytes = offlineStore.receiptBytes(
+                                            context.shop.id, provisional.clientKey
+                                        ) ?: error("The local receipt copy is missing.")
+                                        val result = LocalReceiptPrinter.print(androidContext, bytes)
+                                        offlinePrintMessage = result.fold(
+                                            onSuccess = {
+                                                "Provisional receipt sent to local printer. " +
+                                                    "Check paper before reprinting."
+                                            },
+                                            onFailure = {
+                                                "Receipt not printed. The cash sale is still saved " +
+                                                    "locally. " + (it.message ?: "Check the printer.")
+                                            }
+                                        )
+                                    } catch (failure: Throwable) {
+                                        offlinePrintMessage = "Receipt not printed. Cash sale is " +
+                                            "saved locally: " + (failure.message ?: "Unknown error")
+                                    } finally {
+                                        printing = false
+                                    }
+                                }
+                            },
+                            enabled = !printing && prefs.getString("printer_address", null) != null,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(Icons.Rounded.Print, null)
+                            Spacer(Modifier.width(5.dp))
+                            Text(if (printing) "Printing…" else "Print offline")
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                runCatching {
+                                    val bytes = offlineStore.receiptBytes(
+                                        context.shop.id, provisional.clientKey
+                                    ) ?: error("The local receipt copy is missing.")
+                                    ReceiptPdfExporter.renderThermalBytes(bytes, provisional.paperWidth)
+                                }.onSuccess {
+                                    pendingReceiptPdf = provisional.receiptNumber to it
+                                    saveReceiptPdf.launch(
+                                        ReceiptPdfExporter.fileName(provisional.receiptNumber)
+                                    )
+                                }.onFailure {
+                                    offlinePrintMessage = "PDF error: " +
+                                        (it.message ?: "Local receipt unavailable.")
+                                }
+                            },
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(Icons.Rounded.PictureAsPdf, null)
+                            Spacer(Modifier.width(5.dp))
+                            Text("Save PDF")
+                        }
+                    }
+                    Button(
+                        onClick = { offlineQueued = null; offlinePrintMessage = null },
+                        modifier = Modifier.fillMaxWidth()
+                    ) { Text("Done") }
+                }
+            },
+            shape = RoundedCornerShape(28.dp)
         )
     }
 
@@ -1600,9 +1785,14 @@ fun PosPage(context: ShopContext, entitlements: PlanEntitlements) {
                 entitlements.valid && entitlements.features.contains("paymongo_payments"),
             pricingSubtotal = if (offlineMode) null else retailQuote?.subtotal,
             pricingNote = if (!offlineMode && retailQuote != null) "StorePOS Retail pricing is active • wholesale and eligible promos are already applied." else null,
-            onDismiss = { checkout = false },
-            onComplete = { customerId, bikeId, payments, discount, tax, managerPin, charges, dueDate ->
+            submitting = submittingCheckout,
+            submissionError = error,
+            onDismiss = { if (!submittingCheckout) checkout = false },
+            onComplete = complete@{ customerId, bikeId, payments, discount, tax, managerPin, charges, dueDate ->
+                if (submittingCheckout) return@complete
+                submittingCheckout = true
                 scope.launch {
+                    try {
                     error = null
                     val soldCart = cart
                     val receiptCart = if (!offlineMode && retailQuote != null) {
@@ -1637,6 +1827,7 @@ fun PosPage(context: ShopContext, entitlements: PlanEntitlements) {
                         lastReceiptCart = receiptCart
                         lastPayments = payments
                         lastSale = trainingSale
+                        lastReceiptFreebieRule = null
                         lastSaleTraining = true
                         receiptPrintedOnce = false
                         printMessage = "Training transaction only • nothing was saved to StorePOS Cloud."
@@ -1718,19 +1909,12 @@ fun PosPage(context: ShopContext, entitlements: PlanEntitlements) {
                         return@launch
                     }
 
+                    val cashierSaleKey = UUID.randomUUID().toString()
                     runCatching {
                         if (offlineMode) {
-                            StoreRepository.completeSaleV3(
-                                shopId = context.shop.id,
-                                customerId = customerId,
-                                motorcycleId = bikeId,
-                                jobOrderId = null,
-                                cart = soldCart,
-                                discount = discount,
-                                tax = tax,
-                                payments = payments,
-                                managerPin = managerPin
-                            ) to null
+                            // Avoid network calls while explicitly offline; cash sale and
+                            // thermal receipt are persisted atomically below instead.
+                            throw IllegalStateException("Offline mode: queue cash sale locally.")
                         } else {
                             RetailRepository.checkout(
                                 shopId = context.shop.id,
@@ -1740,7 +1924,8 @@ fun PosPage(context: ShopContext, entitlements: PlanEntitlements) {
                                 payments = payments,
                                 managerPin = managerPin,
                                 charges = charges,
-                                dueDate = dueDate
+                                dueDate = dueDate,
+                                clientKey = cashierSaleKey
                             ).let { it.sale to it.receiptToken }
                         }
                     }.onSuccess { result ->
@@ -1749,6 +1934,7 @@ fun PosPage(context: ShopContext, entitlements: PlanEntitlements) {
                         lastReceiptCart = receiptCart
                         lastPayments = payments
                         lastSale = sale
+                        lastReceiptFreebieRule = receiptFreebieRule
                         lastSaleTraining = false
                         receiptPrintedOnce = false
                         cart = emptyList()
@@ -1775,8 +1961,13 @@ fun PosPage(context: ShopContext, entitlements: PlanEntitlements) {
                                 error = "Manager-approved transactions cannot be queued offline. Reconnect and retry."
                                 return@onFailure
                             }
-                            if (payments.any { it.method in listOf("store_credit","credit") }) {
-                                error = "Store credit and customer credit require an online connection."
+                            if (payments.any { it.method != "cash" }) {
+                                error = "Only cash sales can be queued offline. Verify online payment " +
+                                    "status before retrying. Never charge the customer twice."
+                                return@onFailure
+                            }
+                            if (!offlineStore.isProductCacheTrusted(context.shop.id)) {
+                                error = "Reconnect and refresh the shop catalog after the reset before offline sales."
                                 return@onFailure
                             }
 
@@ -1787,23 +1978,60 @@ fun PosPage(context: ShopContext, entitlements: PlanEntitlements) {
 
                             val provisionalTotal = soldCart.sumOf { it.lineTotal } - discount + tax
                             val first = payments.first()
-                            offlineStore.enqueueSale(
-                                OfflineSalePayload(
-                                    clientKey = UUID.randomUUID().toString(),
-                                    shopId = context.shop.id,
-                                    customerId = customerId,
-                                    motorcycleId = bikeId,
-                                    discountAmount = discount,
-                                    taxAmount = tax,
-                                    amountTendered = first.tendered,
-                                    paymentMethod = first.method,
-                                    referenceNumber = first.referenceNumber,
-                                    items = soldCart.map {
-                                        SaleRpcItem(it.product.id, it.quantity, it.unitPriceOverride)
-                                    },
-                                    payments = payments
-                                )
+                            val offlinePayload = OfflineSalePayload(
+                                clientKey = cashierSaleKey,
+                                shopId = context.shop.id,
+                                cashierId = context.userId,
+                                customerId = customerId,
+                                motorcycleId = bikeId,
+                                discountAmount = discount,
+                                taxAmount = tax,
+                                amountTendered = first.tendered,
+                                paymentMethod = first.method,
+                                referenceNumber = first.referenceNumber,
+                                items = soldCart.map {
+                                    SaleRpcItem(it.product.id, it.quantity, it.unitPrice)
+                                },
+                                payments = payments,
+                                catalogEpoch = offlineStore.cachedCatalogEpoch(context.shop.id)
+                                    ?: error("Trusted catalog epoch missing. Reconnect before selling.")
                             )
+                            val paperWidth = prefs.getInt(
+                                "paper_width", settings.printerPaperWidthMm
+                            )
+                            val receipt = runCatching {
+                                OfflineReceiptFormatter.create(
+                                    shop = context.shop,
+                                    settings = settings,
+                                    clientKey = cashierSaleKey,
+                                    cashierId = context.userId,
+                                    cart = soldCart,
+                                    payments = payments,
+                                    discount = discount,
+                                    tax = tax,
+                                    paperWidth = paperWidth,
+                                    cashierLabel = StoreRepository.currentUserEmail()
+                                        ?: context.member.role,
+                                    footerFeedLines = ReceiptCutSettings.get(androidContext),
+                                    receiptFreebieRule = receiptFreebieRule
+                                )
+                            }.getOrElse { receiptError ->
+                                error = "Cannot save a printable offline receipt. Cart is still " +
+                                    "open: " + (receiptError.message ?: "Check receipt settings.")
+                                return@onFailure
+                            }
+                            try {
+                                offlineStore.enqueueSaleWithReceipt(
+                                    offlinePayload,
+                                    receipt.number,
+                                    paperWidth,
+                                    receipt.thermalBytes
+                                )
+                            } catch (saveFailure: Throwable) {
+                                error = "Offline checkout was NOT saved. Keep the cart open: " +
+                                    (saveFailure.message ?: "Tablet storage error.")
+                                return@onFailure
+                            }
 
                             products = products.map { product ->
                                 val line = soldCart.firstOrNull { it.product.id == product.id }
@@ -1815,8 +2043,34 @@ fun PosPage(context: ShopContext, entitlements: PlanEntitlements) {
                             }
                             offlineStore.saveProducts(context.shop.id, products)
 
-                            offlineQueued = provisionalTotal
-                            pendingCount = offlineStore.pendingSales().count { it.payload.shopId == context.shop.id }
+                            OfflineSyncWorker.requestOnReconnect(androidContext, context.shop.id)
+                            offlineQueued = OfflineQueuedReceipt(
+                                clientKey = cashierSaleKey,
+                                receiptNumber = receipt.number,
+                                provisionalTotal = provisionalTotal,
+                                paperWidth = paperWidth
+                            )
+                            offlinePrintMessage = null
+                            pendingCount = offlineStore.pendingSales(context.shop.id).size
+                            if (settings.autoPrintReceipt &&
+                                prefs.getString("printer_address", null) != null
+                            ) {
+                                printing = true
+                                val sendResult = LocalReceiptPrinter.print(
+                                    androidContext, receipt.thermalBytes
+                                )
+                                offlinePrintMessage = sendResult.fold(
+                                    onSuccess = {
+                                        "Provisional receipt sent to local printer. " +
+                                            "Check paper before retrying."
+                                    },
+                                    onFailure = {
+                                        "Receipt not printed. Cash sale is safely stored locally: " +
+                                            (it.message ?: "Check Bluetooth or USB.")
+                                    }
+                                )
+                                printing = false
+                            }
                             cart = emptyList()
                             checkout = false
                             offlineMode = true
@@ -1824,6 +2078,9 @@ fun PosPage(context: ShopContext, entitlements: PlanEntitlements) {
                         } else {
                             error = StoreRepository.userMessage(failure)
                         }
+                    }
+                    } finally {
+                        submittingCheckout = false
                     }
                 }
             }
@@ -1834,10 +2091,11 @@ fun PosPage(context: ShopContext, entitlements: PlanEntitlements) {
 @Composable
 private fun QuantityEntryDialog(
     product: Product,
+    initialQuantity: Double = 1.0,
     onDismiss: () -> Unit,
     onApply: (Double) -> Unit
 ) {
-    var value by remember(product.id) { mutableStateOf("1") }
+    var value by remember(product.id) { mutableStateOf(qtyForPos(initialQuantity)) }
     val quantity = value.toDoubleOrNull() ?: 0.0
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -1860,7 +2118,7 @@ private fun QuantityEntryDialog(
             }
         },
         confirmButton = {
-            Button(onClick = { onApply(quantity) }, enabled = quantity > 0) { Text("Add to cart") }
+            Button(onClick = { onApply(quantity) }, enabled = quantity.isFinite() && quantity > 0) { Text("Set quantity") }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } }
     )
@@ -1961,11 +2219,17 @@ private fun changeQty(cart: List<CartLine>, product: Product, delta: Double): Li
 @Composable
 private fun ProductList(
     products: List<Product>,
+    scannerProducts: List<Product>,
+    categoryOptions: List<CashierCategoryOption>,
+    selectedCategory: String?,
+    onCategory: (String?) -> Unit,
     query: String,
     onQuery: (String) -> Unit,
     onAdd: (Product) -> Unit,
     onSubmit: (String) -> Unit,
     onScan: () -> Unit,
+    enabled: Boolean,
+    offline: Boolean,
     modifier: Modifier
 ) {
     // A Bluetooth HID / keyboard-wedge scanner types into the focused field.
@@ -1981,6 +2245,7 @@ private fun ProductList(
     val pendingHidInput = remember { mutableStateOf(query) }
 
     fun submitKeyboardScan(code: String) {
+        if (!enabled) return
         pendingHidInput.value = ""
         scannedCodeOrNull(code)?.let(onSubmit)
         scanFocusRequester.requestFocus()
@@ -1992,13 +2257,13 @@ private fun ProductList(
         softwareKeyboard?.hide()
     }
 
-    LaunchedEffect(query, products) {
+    LaunchedEffect(query, scannerProducts, enabled) {
         val candidate = query.trim()
-        if (candidate.length >= 6) {
+        if (enabled && candidate.length >= 6) {
             // Scanner types quickly; the debounce also supports models whose
             // Enter/Tab suffix has been disabled in the scanner's firmware.
             delay(200)
-            val exactMatch = products.any {
+            val exactMatch = scannerProducts.any {
                 it.barcode.equals(candidate, ignoreCase = true) ||
                     it.sku.equals(candidate, ignoreCase = true)
             }
@@ -2035,8 +2300,8 @@ private fun ProductList(
                     }
                 },
             singleLine = true,
+            readOnly = !enabled,
             placeholder = { Text("Search name, SKU, barcode or brand") },
-            supportingText = { Text("Bluetooth HID: scan repeatedly · Enter/Tab suffix supported") },
             leadingIcon = { Icon(Icons.Rounded.Search, null) },
             trailingIcon = {
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -2050,43 +2315,46 @@ private fun ProductList(
                             Icon(Icons.Rounded.Close, contentDescription = "Clear scanner search")
                         }
                     }
-                    IconButton(onClick = onScan) {
+                    IconButton(onClick = onScan, enabled = enabled) {
                         Icon(Icons.Rounded.QrCodeScanner, contentDescription = "Scan with camera")
                     }
                 }
             },
             shape = RoundedCornerShape(16.dp)
         )
+        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            item {
+                FilterChip(selected = selectedCategory == null, onClick = { onCategory(null) },
+                    label = { Text("All items") }, enabled = enabled)
+            }
+            items(categoryOptions, key = { it.key }) { category ->
+                FilterChip(selected = selectedCategory == category.key, onClick = { onCategory(category.key) },
+                    label = { Text(category.label, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                    enabled = enabled)
+            }
+        }
+        Text("${products.size} matching products", style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant)
         if (products.isEmpty()) {
-            EmptyView("No products found", "Add products in Inventory or change the search.", Modifier.weight(1f))
+            EmptyView("No products found", "Try another category or search. Barcode scans still check the full catalog.",
+                Modifier.weight(1f))
         } else {
-            LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            val imageCache = remember { CashierImageCache() }
+            LazyVerticalGrid(
+                columns = GridCells.Adaptive(minSize = 140.dp),
+                modifier = Modifier.weight(1f),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                contentPadding = PaddingValues(bottom = 4.dp)
+            ) {
                 items(products, key = { it.id }) { p ->
-                    Card(
-                        Modifier.fillMaxWidth().clickable {
-                            onAdd(p)
-                            pendingHidInput.value = ""
-                            onQuery("")
-                            scanFocusRequester.requestFocus()
-                            softwareKeyboard?.hide()
-                        },
-                        shape = RoundedCornerShape(18.dp)
-                    ) {
-                        Row(Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
-                            Column(Modifier.weight(1f)) {
-                                Text(p.name, fontWeight = FontWeight.Bold)
-                                Text(
-                                    listOfNotNull(p.brand, p.sku).joinToString(" • "),
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                                Text(
-                                    "Stock " + p.stockQuantity + " " + p.unit,
-                                    style = MaterialTheme.typography.bodySmall
-                                )
-                            }
-                            Text(money(p.sellingPrice), fontWeight = FontWeight.Black)
-                        }
-                    }
+                    CashierProductTile(p, imageCache, online = !offline, enabled = enabled, onClick = {
+                        onAdd(p)
+                        pendingHidInput.value = ""
+                        onQuery("")
+                        scanFocusRequester.requestFocus()
+                        softwareKeyboard?.hide()
+                    })
                 }
             }
         }
@@ -2094,71 +2362,106 @@ private fun ProductList(
 }
 
 @Composable
+private fun CheckoutAction(onCheckout: () -> Unit, enabled: Boolean, preparing: Boolean, modifier: Modifier = Modifier) {
+    Button(onClick = onCheckout, enabled = enabled, modifier = modifier.heightIn(min = 56.dp),
+        shape = RoundedCornerShape(12.dp)) {
+        if (preparing) {
+            CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+            Spacer(Modifier.width(8.dp))
+        }
+        Text(if (preparing) "Preparing…" else "Checkout", style = MaterialTheme.typography.titleMedium,
+            fontWeight = FontWeight.Bold)
+    }
+}
+
+@Composable
+private fun CashierCartLine(
+    line: CartLine,
+    onQty: (Product, Double) -> Unit,
+    onOverride: (Product) -> Unit,
+    onEditQuantity: (Product) -> Unit,
+    onRemove: (Product) -> Unit,
+    enabled: Boolean = true
+) {
+    Column(Modifier.fillMaxWidth().padding(vertical = 5.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text(line.product.name, fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                Text(money(line.unitPrice) + " / " + line.product.unit +
+                    if (line.hasPriceOverride) " • Override" else "",
+                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            Text(money(line.lineTotal), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+        }
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            if (line.product.isWeighed) {
+                OutlinedButton(onClick = { onEditQuantity(line.product) }, enabled = enabled) {
+                    Text(qtyForPos(line.quantity) + " " + line.product.unit)
+                }
+            } else {
+                IconButton(onClick = { onQty(line.product, -1.0) }, enabled = enabled) {
+                    Icon(Icons.Rounded.Remove, contentDescription = "Decrease quantity")
+                }
+                Text(qtyForPos(line.quantity), fontWeight = FontWeight.Bold)
+                IconButton(onClick = { onQty(line.product, 1.0) }, enabled = enabled) {
+                    Icon(Icons.Rounded.Add, contentDescription = "Increase quantity")
+                }
+            }
+            Spacer(Modifier.weight(1f))
+            IconButton(onClick = { onOverride(line.product) }, enabled = enabled) {
+                Icon(Icons.Rounded.PriceChange, contentDescription = "Override price")
+            }
+            IconButton(onClick = { onRemove(line.product) }, enabled = enabled) {
+                Icon(Icons.Rounded.DeleteOutline, contentDescription = "Remove product")
+            }
+        }
+    }
+    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+}
+
+@Composable
 private fun CartCard(
     cart: List<CartLine>,
     onQty: (Product, Double) -> Unit,
     onOverride: (Product) -> Unit,
+    onEditQuantity: (Product) -> Unit,
+    onRemove: (Product) -> Unit,
     onHold: () -> Unit,
     onCheckout: () -> Unit,
     checkoutEnabled: Boolean,
     holdEnabled: Boolean,
+    editingEnabled: Boolean,
+    preparing: Boolean,
     modifier: Modifier
 ) {
     MotoCard(modifier.fillMaxHeight()) {
-        Text("Current sale", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("Current sale", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold,
+                modifier = Modifier.weight(1f))
+            Text("${cart.size} lines", style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
         if (cart.isEmpty()) {
-            EmptyView("Cart is empty", "Choose a product to start a transaction.", Modifier.weight(1f))
+            EmptyView("Cart is empty", "Tap a product or scan a barcode.", Modifier.weight(1f))
         } else {
             LazyColumn(Modifier.weight(1f)) {
                 items(cart, key = { it.product.id }) { line ->
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Column(Modifier.weight(1f)) {
-                            Text(line.product.name)
-                            Text(
-                                money(line.lineTotal) + " • " + money(line.unitPrice) + " each" +
-                                    if (line.hasPriceOverride) " • OVERRIDE" else "",
-                                color = if (line.hasPriceOverride) MaterialTheme.colorScheme.tertiary
-                                    else MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                        IconButton(onClick = { onOverride(line.product) }) {
-                            Icon(Icons.Rounded.PriceChange, contentDescription = "Override price")
-                        }
-                        IconButton(onClick = { onQty(line.product, -1.0) }) {
-                            Icon(Icons.Rounded.Remove, null)
-                        }
-                        Text(line.quantity.toInt().toString(), fontWeight = FontWeight.Bold)
-                        IconButton(onClick = { onQty(line.product, 1.0) }) {
-                            Icon(Icons.Rounded.Add, null)
-                        }
-                    }
-                    HorizontalDivider()
-                }
-            }
-            Text(
-                money(cart.sumOf { it.lineTotal }),
-                style = MaterialTheme.typography.headlineMedium,
-                fontWeight = FontWeight.Black
-            )
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedButton(
-                    onClick = onHold,
-                    enabled = holdEnabled,
-                    modifier = Modifier.weight(1f).height(52.dp)
-                ) {
-                    Icon(Icons.Rounded.PauseCircle, null)
-                    Spacer(Modifier.width(5.dp))
-                    Text("Hold")
-                }
-                Button(
-                    onClick = onCheckout,
-                    enabled = checkoutEnabled,
-                    modifier = Modifier.weight(1f).height(52.dp)
-                ) {
-                    Text("Checkout")
+                    CashierCartLine(line, onQty, onOverride, onEditQuantity, onRemove, editingEnabled)
                 }
             }
         }
+        HorizontalDivider()
+        Text("Cart subtotal", style = MaterialTheme.typography.labelLarge,
+            color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Text(money(cart.sumOf { it.lineTotal }), style = MaterialTheme.typography.headlineLarge, fontWeight = FontWeight.Bold)
+        Text("Final taxes, discounts and eligible promos are calculated at checkout.",
+            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        OutlinedButton(onClick = onHold, enabled = holdEnabled, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
+            Icon(Icons.Rounded.PauseCircle, null)
+            Spacer(Modifier.width(5.dp))
+            Text("Hold sale")
+        }
+        CheckoutAction(onCheckout, checkoutEnabled, preparing, Modifier.fillMaxWidth())
     }
 }
 
@@ -2212,43 +2515,27 @@ private fun CartEditorDialog(
     cart: List<CartLine>,
     onDismiss: () -> Unit,
     onQty: (Product, Double) -> Unit,
-    onOverride: (Product) -> Unit
+    onOverride: (Product) -> Unit,
+    onEditQuantity: (Product) -> Unit,
+    onRemove: (Product) -> Unit
 ) {
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Current sale") },
+        title = { Text("Current sale • " + cart.size + " lines") },
         text = {
-            LazyColumn(
-                modifier = Modifier.heightIn(max = 520.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                items(cart, key = { it.product.id }) { line ->
-                    Surface(tonalElevation = 2.dp, shape = RoundedCornerShape(12.dp)) {
-                        Row(
-                            Modifier.fillMaxWidth().padding(10.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Column(Modifier.weight(1f)) {
-                                Text(line.product.name, fontWeight = FontWeight.Bold)
-                                Text(
-                                    money(line.unitPrice) + " each" +
-                                        if (line.hasPriceOverride) " • OVERRIDE" else "",
-                                    style = MaterialTheme.typography.bodySmall
-                                )
-                            }
-                            IconButton(onClick = { onOverride(line.product) }) {
-                                Icon(Icons.Rounded.PriceChange, contentDescription = "Override price")
-                            }
-                            IconButton(onClick = { onQty(line.product, -1.0) }) {
-                                Icon(Icons.Rounded.Remove, contentDescription = "Decrease")
-                            }
-                            Text(line.quantity.toInt().toString(), fontWeight = FontWeight.Bold)
-                            IconButton(onClick = { onQty(line.product, 1.0) }) {
-                                Icon(Icons.Rounded.Add, contentDescription = "Increase")
-                            }
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (cart.isEmpty()) {
+                    Text("Your cart is empty.")
+                } else {
+                    LazyColumn(modifier = Modifier.heightIn(max = 420.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        items(cart, key = { it.product.id }) { line ->
+                            CashierCartLine(line, onQty, onOverride, onEditQuantity, onRemove)
                         }
                     }
                 }
+                Text("Subtotal: " + money(cart.sumOf { it.lineTotal }), style = MaterialTheme.typography.titleLarge,
+                    fontWeight = FontWeight.Bold)
             }
         },
         confirmButton = { Button(onClick = onDismiss) { Text("Done") } }

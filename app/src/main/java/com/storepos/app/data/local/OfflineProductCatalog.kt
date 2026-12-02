@@ -3,30 +3,24 @@ package com.storepos.app.data.local
 import com.storepos.app.data.model.PendingOfflineSale
 import com.storepos.app.data.model.Product
 
-/**
- * A cloud snapshot does not yet include sales waiting in this device's offline queue.
- * Overlay only this shop's pending quantities, avoiding a temporary stock increase
- * during reconnection. Never apply this to a cached snapshot: offline checkouts
- * already deduct those quantities before saving to SQLite.
- */
-internal fun productsWithPendingOfflineSales(
+/** Local cash sales with the current trusted catalog epoch are not in cloud stock yet. */
+internal fun productsWithQueuedCashSales(
     cloudProducts: List<Product>,
-    pending: List<PendingOfflineSale>,
-    shopId: String
+    unsyncedSales: List<PendingOfflineSale>,
+    shopId: String,
+    currentEpoch: String
 ): List<Product> {
-    val unsynced = mutableMapOf<String, Double>()
-    pending.asSequence()
-        .filter { it.payload.shopId == shopId }
+    val quantities = mutableMapOf<String, Double>()
+    unsyncedSales.asSequence()
+        .filter { it.payload.shopId == shopId && it.payload.catalogEpoch == currentEpoch }
         .flatMap { it.payload.items.asSequence() }
-        .filter { it.quantity > 0.0 }
+        .filter { it.quantity > 0 }
         .forEach { line ->
-            unsynced[line.productId] = (unsynced[line.productId] ?: 0.0) + line.quantity
+            quantities[line.productId] = (quantities[line.productId] ?: 0.0) + line.quantity
         }
     return cloudProducts.map { product ->
-        val sold = if (product.shopId == shopId && product.trackStock) {
-            unsynced[product.id] ?: 0.0
-        } else 0.0
-        if (sold == 0.0) product
-        else product.copy(stockQuantity = (product.stockQuantity - sold).coerceAtLeast(0.0))
+        val units = if (product.shopId == shopId && product.trackStock) quantities[product.id] ?: 0.0 else 0.0
+        if (units == 0.0) product
+        else product.copy(stockQuantity = (product.stockQuantity - units).coerceAtLeast(0.0))
     }
 }
