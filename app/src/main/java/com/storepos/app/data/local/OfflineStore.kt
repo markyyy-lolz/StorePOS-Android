@@ -90,6 +90,14 @@ class OfflineStore(context: Context) : SQLiteOpenHelper(
     fun productsCloudSyncedAt(shopId: String): Long? =
         getBlob("products_cloud_sync:$shopId")?.toLongOrNull()
 
+    fun saveCategories(shopId: String, categories: List<ProductCategory>) =
+        putBlob("categories:$shopId", json.encodeToString(categories))
+
+    fun loadCategories(shopId: String): List<ProductCategory> =
+        getBlob("categories:$shopId")?.let {
+            runCatching { json.decodeFromString<List<ProductCategory>>(it) }.getOrDefault(emptyList())
+        } ?: emptyList()
+
     fun saveCustomers(shopId: String, customers: List<Customer>) =
         putBlob("customers:$shopId", json.encodeToString(customers))
 
