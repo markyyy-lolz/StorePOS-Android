@@ -912,7 +912,7 @@ fun PosPage(context: ShopContext, entitlements: PlanEntitlements) {
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
                             Column(Modifier.weight(1f)) {
-                                Text(cart.sumOf { it.quantity }.toInt().toString() + " item(s)")
+                                Text(qtyForPos(cart.sumOf { it.quantity }) + " item(s)")
                                 Text(money(cart.sumOf { it.lineTotal }), fontWeight = FontWeight.Black)
                             }
                             OutlinedButton(onClick = { cartEditorOpen = true }, enabled = cart.isNotEmpty()) {
@@ -925,9 +925,9 @@ fun PosPage(context: ShopContext, entitlements: PlanEntitlements) {
                             }
                             Button(
                                 onClick = { beginCheckout() },
-                                enabled = cart.isNotEmpty() && registerOpen
+                                enabled = cart.isNotEmpty() && registerOpen && !preparingCheckout
                             ) {
-                                Text("Checkout")
+                                Text(if (preparingCheckout) "Preparing…" else "Checkout")
                             }
                         }
                     }
