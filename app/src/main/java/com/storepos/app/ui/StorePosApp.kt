@@ -508,7 +508,7 @@ private fun MainShell(
                     licenseAccess = licenseAccess,
                     entitlements = entitlements,
                     onNavigate = { target -> if (target in availablePages) pageName = target.name },
-                    modifier = Modifier.weight(1f)
+                    modifier = Modifier.weight(1f).statusBarsPadding().navigationBarsPadding()
                 )
             }
         } else {
@@ -528,7 +528,8 @@ private fun MainShell(
                     licenseAccess = licenseAccess,
                     entitlements = entitlements,
                     onNavigate = { target -> if (target in availablePages) pageName = target.name },
-                    modifier = Modifier.padding(padding)
+                    modifier = Modifier.padding(padding),
+                    compact = true
                 )
             }
         }
@@ -656,14 +657,13 @@ private fun MobileNav(
                 )
             }
 
-            if (remaining.isNotEmpty()) {
-                NavigationBarItem(
-                    selected = selected in remaining,
-                    onClick = { moreOpen = true },
-                    icon = { Icon(Icons.Rounded.MoreHoriz, null) },
-                    label = { Text("More") }
-                )
-            }
+            // Keep account actions reachable even for roles with no secondary pages.
+            NavigationBarItem(
+                selected = moreOpen || selected in remaining,
+                onClick = { moreOpen = true },
+                icon = { Icon(Icons.Rounded.MoreHoriz, null) },
+                label = { Text("More") }
+            )
         }
 
         DropdownMenu(
@@ -701,13 +701,14 @@ private fun PageContent(
     licenseAccess: LicenseAccess,
     entitlements: PlanEntitlements,
     onNavigate: (AppPage) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    compact: Boolean = false
 ) {
     Column(
         modifier = modifier
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.background)
-            .padding(20.dp)
+            .padding(if (compact) 12.dp else 20.dp)
     ) {
         if (licenseAccess.trial) {
             Surface(
@@ -720,7 +721,7 @@ private fun PageContent(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    Column {
+                    Column(Modifier.weight(1f)) {
                         Text("StorePOS Pro Trial", fontWeight = FontWeight.Bold)
                         Text(
                             licenseAccess.message ?: "7-day Pro Trial",
