@@ -862,6 +862,7 @@ fun PosPage(context: ShopContext, entitlements: PlanEntitlements) {
 
         BoxWithConstraints(Modifier.weight(1f)) {
             val wide = maxWidth >= 680.dp
+            val cartPanelWidth = (maxWidth * 0.38f).coerceIn(280.dp, 420.dp)
             val canCheckout = cart.isNotEmpty() && registerOpen && !checkoutLocked
             val canHold = !trainingMode && settings.allowHoldSales && cart.isNotEmpty() && !offlineMode && !checkoutLocked
             val catalog: @Composable (Modifier) -> Unit = { gridModifier ->
@@ -901,7 +902,7 @@ fun PosPage(context: ShopContext, entitlements: PlanEntitlements) {
                         holdEnabled = canHold,
                         editingEnabled = !checkoutLocked,
                         preparing = preparingCheckout,
-                        modifier = Modifier.widthIn(min = 280.dp, max = 420.dp).width(maxWidth * 0.38f)
+                        modifier = Modifier.width(cartPanelWidth)
                     )
                 }
             } else {
